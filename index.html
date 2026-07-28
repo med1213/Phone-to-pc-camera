@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Phone to PC Camera Stream</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.2/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --accent: #4fd1c5;
+    --text: #e7e9ee;
+    --muted: #8b93a3;
+    --danger: #e5534b;
+    --ok: #4fd18c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 24px 16px 40px;
+    min-height: 100vh;
+  }
+  h1 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    margin: 0 0 4px;
+  }
+  p.sub {
+    color: var(--muted);
+    font-size: 0.85rem;
+    margin: 0 0 20px;
+    text-align: center;
+    max-width: 420px;
+  }
+  .frame {
+    width: 100%;
+    max-width: 480px;
+    aspect-ratio: 3 / 4;
+    background: var(--panel);
+    border-radius: 16px;
+    overflow: hidden;
+    position: relative;
+    border: 1px solid #262b36;
+  }
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    background: #000;
+  }
+  .placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    font-size: 0.9rem;
+    text-align: center;
+    padding: 20px;
+  }
+  .panel {
+    width: 100%;
+    max-width: 480px;
+    background: var(--panel);
+    border: 1px solid #262b36;
+    border-radius: 14px;
+    padding: 18px;
+    margin-top: 18px;
+    text-align: center;
+  }
+  .link-box {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  input[type=text] {
+    flex: 1;
+    background: #0c0e12;
+    border: 1px solid #2a3140;
+    color: var(--text);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 0.8rem;
+  }
+  button {
+    background: var(--accent);
+    color: #05201d;
+    border: none;
+    padding: 12px 18px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button.secondary {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid #333a48;
+  }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .controls {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  img.qr {
+    margin-top: 14px;
+    border-radius: 10px;
+    background: #fff;
+    padding: 8px;
+  }
+  .status {
+    margin-top: 14px;
+    font-size: 0.8rem;
+    color: var(--muted);
+    max-width: 480px;
+    text-align: center;
+  }
+  .status.err { color: var(--danger); }
+  .status.ok { color: var(--ok); }
+  .dot {
+    display: inline-block;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    margin-right: 6px;
+  }
+  .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+</style>
+</head>
+<body>
+
+<h1 id="title">Camera Stream</h1>
+<p class="sub" id="subtitle">Loading…</p>
+
+<div class="frame">
+  <video id="video" autoplay playsinline muted></video>
+  <div class="placeholder" id="placeholder">Waiting…</div>
+</div>
+
+<div class="panel" id="hostPanel" style="display:none;">
+  <div><span class="dot" id="dot"></span><span id="dotLabel">Waiting for phone to connect</span></div>
+  <div class="link-box">
+    <input type="text" id="linkInput" readonly>
+    <button id="copyBtn">Copy</button>
+  </div>
+  <div id="qrcode" class="qr" style="display:inline-block;"></div>
+</div>
+
+<div class="controls" id="phoneControls" style="display:none;">
+  <button id="switchBtn" class="secondary">Switch Camera</button>
+  <button id="stopBtn" class="secondary">Stop</button>
+</div>
+
+<div class="status" id="status"></div>
+
+<script>
+  const video = document.getElementById('video');
+  const placeholder = document.getElementById('placeholder');
+  const statusEl = document.getElementById('status');
+  const titleEl = document.getElementById('title');
+  const subtitleEl = document.getElementById('subtitle');
+
+  function setStatus(msg, type) {
+    statusEl.textContent = msg;
+    statusEl.className = 'status' + (type ? ' ' + type : '');
+  }
+
+  const params = new URLSearchParams(location.search);
+  const roomId = params.get('room');
+
+  // Public STUN + free TURN relay (Open Relay Project) so connections still
+  // work when simple STUN can't punch through a NAT/firewall (common on
+  // cellular networks or strict routers).
+  const rtcConfig = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:openrelay.metered.ca:80' },
+      { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+      { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+      { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
+    ]
+  };
+
+  if (!roomId) {
+    // ---------- HOST MODE (PC) ----------
+    titleEl.textContent = 'Waiting for Phone';
+    subtitleEl.textContent = 'Open the link below on your phone to start streaming its camera here.';
+    document.getElementById('hostPanel').style.display = 'block';
+
+    const hostId = 'cam-' + Math.random().toString(36).slice(2, 9);
+    const peer = new Peer(hostId, { config: rtcConfig });
+
+    peer.on('open', id => {
+      const link = location.origin + location.pathname + '?room=' + id;
+      document.getElementById('linkInput').value = link;
+      try {
+        if (typeof QRCode === 'undefined') throw new Error('QR library did not load');
+        new QRCode(document.getElementById('qrcode'), {
+          text: link,
+          width: 260,
+          height: 260,
+          correctLevel: QRCode.CorrectLevel.L,
+          colorDark: '#000000',
+          colorLight: '#ffffff'
+        });
+        setStatus('Share this link or QR code with your phone.');
+      } catch (e) {
+        document.getElementById('qrcode').style.display = 'none';
+        setStatus('QR code failed to load — just copy the link below instead.', 'err');
+      }
+    });
+
+    peer.on('error', err => setStatus('Connection error: ' + err.type, 'err'));
+
+    peer.on('call', call => {
+      call.answer(); // no outgoing stream from PC, just receiving
+      call.on('stream', remoteStream => {
+        video.srcObject = remoteStream;
+        video.play().catch(err => setStatus('Autoplay blocked, tap the video to start it.', 'err'));
+        placeholder.style.display = 'none';
+        document.getElementById('dot').classList.add('live');
+        document.getElementById('dotLabel').textContent = 'Phone connected — live';
+        setStatus('Streaming from phone.', 'ok');
+
+        // Surface the underlying ICE connection state for troubleshooting.
+        const pc = call.peerConnection;
+        if (pc) {
+          pc.oniceconnectionstatechange = () => {
+            const state = pc.iceConnectionState;
+            if (state === 'failed' || state === 'disconnected') {
+              setStatus('Connection lost (ICE state: ' + state + '). Both devices may be on a network blocking the connection.', 'err');
+            } else if (state === 'connected' || state === 'completed') {
+              setStatus('Streaming from phone. (ICE: ' + state + ')', 'ok');
+            }
+          };
+        }
+      });
+      call.on('close', () => {
+        video.srcObject = null;
+        placeholder.style.display = 'flex';
+        document.getElementById('dot').classList.remove('live');
+        document.getElementById('dotLabel').textContent = 'Phone disconnected';
+        setStatus('Phone disconnected.');
+      });
+    });
+
+    document.getElementById('copyBtn').addEventListener('click', () => {
+      const input = document.getElementById('linkInput');
+      input.select();
+      navigator.clipboard.writeText(input.value).then(() => setStatus('Link copied.', 'ok'));
+    });
+
+  } else {
+    // ---------- PHONE MODE ----------
+    titleEl.textContent = 'Streaming to PC';
+    subtitleEl.textContent = 'Keep this tab open while streaming.';
+    document.getElementById('phoneControls').style.display = 'flex';
+    video.muted = true;
+
+    let facingMode = 'environment';
+    let currentStream = null;
+    let activeCall = null;
+    const peer = new Peer(undefined, { config: rtcConfig });
+
+    async function startAndCall() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus('Camera API not supported in this browser.', 'err');
+        return;
+      }
+      if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
+        setStatus('This page must be served over HTTPS for camera access to work.', 'err');
+        return;
+      }
+      try {
+        if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+        currentStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode }, audio: false });
+        video.srcObject = currentStream;
+        placeholder.style.display = 'none';
+
+        if (activeCall) activeCall.close();
+        activeCall = peer.call(roomId, currentStream);
+        setStatus('Calling PC…');
+
+        const pc = activeCall.peerConnection;
+        if (pc) {
+          pc.oniceconnectionstatechange = () => {
+            const state = pc.iceConnectionState;
+            if (state === 'connected' || state === 'completed') {
+              setStatus('Connected — streaming to PC.', 'ok');
+            } else if (state === 'failed' || state === 'disconnected') {
+              setStatus('Could not reach the PC (network blocked the connection). Try a different network.', 'err');
+            }
+          };
+        }
+      } catch (err) {
+        let msg = 'Camera error: ' + err.message;
+        if (err.name === 'NotAllowedError') msg = 'Camera permission denied.';
+        if (err.name === 'NotFoundError') msg = 'No camera found on this device.';
+        setStatus(msg, 'err');
+      }
+    }
+
+    peer.on('open', () => {
+      setStatus('Connecting to PC…');
+      startAndCall();
+    });
+
+    peer.on('error', err => setStatus('Connection error: ' + err.type, 'err'));
+
+    document.getElementById('switchBtn').addEventListener('click', () => {
+      facingMode = facingMode === 'environment' ? 'user' : 'environment';
+      startAndCall();
+    });
+
+    document.getElementById('stopBtn').addEventListener('click', () => {
+      if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+      if (activeCall) activeCall.close();
+      video.srcObject = null;
+      placeholder.style.display = 'flex';
+      placeholder.textContent = 'Stopped.';
+      setStatus('Stopped streaming.');
+    });
+  }
+</script>
+
+</body>
+</html>
